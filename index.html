@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>🚚 Gestor de Entregas Inteligente</title>
+
+<!-- SweetAlert -->
+<script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
+<!-- SortableJS -->
+<script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js"></script>
+
+<style>
+html, body { height: 100%; margin: 0; font-family: "Poppins", sans-serif; }
+header { background: #4285F4; color: white; text-align: center; padding: 15px; font-size: 22px; font-weight: bold; }
+#sidebar { background: white; padding: 10px; display: flex; flex-direction: column; gap: 10px; border-bottom: 2px solid #ddd; }
+button { padding: 12px; font-size: 16px; border: none; border-radius: 8px; cursor: pointer; color: white; font-weight: 600; }
+#add-location { background: #34A853; }
+#add-link { background: #5C6BC0; }
+#start-route { background: #F4B400; }
+#stop-route { background: #EA4335; }
+#locate-me { background: #1E88E5; }
+#map { flex: 1; width: 100%; height: calc(100vh - 250px); position: relative; }
+ul { list-style: none; padding: 0; margin: 0; }
+li { padding: 10px; border-bottom: 1px solid #eee; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; background: #fafafa; border-radius: 6px; cursor: grab; }
+.telefono-link { color: #34A853; text-decoration: none; }
+.btns { display: flex; gap: 5px; }
+.delete-btn, .edit-btn { color: white; border: none; border-radius: 5px; padding: 5px 10px; cursor: pointer; }
+.delete-btn { background: #EA4335; }
+.edit-btn { background: #5C6BC0; }
+
+/* Panel inferior de navegación */
+#route-info {
+  position: fixed;
+  bottom: 0;
+  width: 100%;
+  background: rgba(255,255,255,0.95);
+  color: #202124;
+  padding: 14px 20px;
+  font-size: 16px;
+  box-shadow: 0 -3px 12px rgba(0,0,0,0.15);
+  display: none;
+  z-index: 1000;
+  border-top-left-radius: 12px;
+  border-top-right-radius: 12px;
+}
+#route-info div { margin: 4px 0; }
+</style>
+</head>
+<body>
+<header>🚚 Gestor de Entregas Inteligente</header>
+
+<div id="sidebar">
+  <button id="add-location">🗺️ Agregar desde mapa</button>
+  <button id="add-link">📍 Agregar por enlace</button>
+  <button id="start-route">▶️ Comenzar ruta</button>
+  <button id="stop-route">⏹️ Detener ruta</button>
+  <button id="locate-me">📍 Mi ubicación</button>
+  <ul id="location-list"></ul>
+</div>
+
+<div id="map"></div>
+
+<div id="route-info">
+  <div id="dest-name">Destino: -</div>
+  <div id="eta-time">Tiempo estimado: -</div>
+  <div id="distance">Distancia restante: -</div>
+  <div id="arrival-time">Hora estimada de llegada: -</div>
+</div>
+
+<script>
+document.addEventListener("DOMContentLoaded", function() {
+
+  let map, userMarker, userPos = null;
+  let addingMode = false;
+  let markers = [];
+  let directionsService;
+  let watchId = null;
+
+  // Variables de navegación
+  let currentDestinationIndex = 0;
+  let activeRenderer = null;
+
+  const routePanel = document.getElementById("route-info");
+  const destNameEl = document.getElementById("dest-name");
+  const etaTimeEl = document.getElementById("eta-time");
+  const distanceEl = document.getElementById("distance");
+  const arrivalTimeEl = document.getElementById("arrival-time");
+
+  const RADIO_LLEGADA_METROS = 50;
+
+  function initMap() {
+    map = new google.maps.Map(document.getElementById("map"), {
+      center: { lat: -12.0464, lng: -77.0428 },
+      zoom: 18,
+      tilt: 60,
+      heading: 0,
+      mapId: "4504f8b37365c3d0",
+      streetViewControl: false,
+      rotateControl: false
+    });
+
+    directionsService = new google.maps.DirectionsService();
+
+    if (navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(pos => {
+        userPos = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        initUserMarker(userPos);
+        map.setCenter(userPos);
+      }, () => Swal.fire("Error", "No se pudo acceder a tu ubicación.", "error"));
+    }
+
+    // Click para agregar entrega
+    map.addListener("click", e => { if (addingMode) abrirFormularioEntrega(e.latLng); });
+  }
+
+  function initUserMarker(pos) {
+    if (userMarker) userMarker.setMap(null);
+    userMarker = new google.maps.Marker({
+      position: pos,
+      map,
+      title: "Tu ubicación",
+      icon: {
+        path: google.maps.SymbolPath.FORWARD_CLOSED_ARROW,
+        scale: 8,
+        fillColor: "#4285F4",
+        fillOpacity: 1,
+        strokeWeight: 2,
+        rotation: 0
+      }
+    });
+  }
+
+  // --- Botones ---
+  document.getElementById("add-location").addEventListener("click", toggleAgregar);
+  document.getElementById("add-link").addEventListener("click", agregarPorLink);
+  document.getElementById("start-route").addEventListener("click", comenzarRuta);
+  document.getElementById("stop-route").addEventListener("click", detenerRuta);
+  document.getElementById("locate-me").addEventListener("click", centrarUbicacion);
+
+  function toggleAgregar() {
+    addingMode = !addingMode;
+    Swal.fire("Modo agregar", addingMode ? "Toca el mapa para agregar una entrega" : "Modo agregar desactivado", "info");
+  }
+
+  function agregarPorLink() {
+    Swal.fire({
+      title: "Agregar por enlace de Google Maps",
+      input: "text",
+      inputLabel: "Pega el enlace (maps.app.goo.gl o maps.google.com)",
+      showCancelButton: true,
+      confirmButtonText: "Buscar",
+    }).then((res) => {
+      if (!res.isConfirmed || !res.value) return;
+      const link = res.value;
+      const match = link.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
+      if (match) {
+        const lat = parseFloat(match[1]);
+        const lng = parseFloat(match[2]);
+        abrirFormularioEntrega({ lat, lng });
+      } else {
+        Swal.fire("Error", "No se pudo leer la ubicación del enlace.", "error");
+      }
+    });
+  }
+
+  function abrirFormularioEntrega(latLng, data = null, index = null) {
+    Swal.fire({
+      title: data ? "Editar entrega" : "Nueva entrega",
+      html: `
+        <input type="text" id="nombre" class="swal2-input" placeholder="Nombre del cliente" value="${data ? data.nombre : ""}">
+        <input type="tel" id="telefono" class="swal2-input" placeholder="Número de celular" value="${data ? data.telefono : ""}">
+      `,
+      showCancelButton: true,
+      confirmButtonText: data ? "Guardar cambios" : "Guardar entrega",
+      preConfirm: () => {
+        const nombre = document.getElementById("nombre").value.trim();
+        const telefono = document.getElementById("telefono").value.trim();
+        if (!nombre || !telefono) {
+          Swal.showValidationMessage("Por favor, completa ambos campos");
+          return false;
+        }
+        return { nombre, telefono };
+      }
+    }).then((res) => {
+      if (res.isConfirmed) {
+        if (data && index !== null) {
+          markers[index].nombre = res.value.nombre;
+          markers[index].telefono = res.value.telefono;
+        } else {
+          const marker = new google.maps.Marker({
+            position: latLng,
+            map,
+            title: res.value.nombre,
+          });
+          markers.push({ nombre: res.value.nombre, telefono: res.value.telefono, marker });
+        }
+        actualizarLista();
+      }
+    });
+  }
+
+  function actualizarLista() {
+    const lista = document.getElementById("location-list");
+    lista.innerHTML = "";
+    markers.forEach((m, i) => {
+      const li = document.createElement("li");
+      li.innerHTML = `
+        <div>
+          <b>${i + 1}. ${m.nombre}</b><br>
+          📞 <a href="tel:${m.telefono}" class="telefono-link">${m.telefono}</a>
+        </div>
+        <div class="btns">
+          <button class="edit-btn">✏️</button>
+          <button class="delete-btn">🗑️</button>
+        </div>
+      `;
+      li.querySelector(".delete-btn").addEventListener("click", () => {
+        m.marker.setMap(null);
+        markers.splice(i, 1);
+        actualizarLista();
+      });
+      li.querySelector(".edit-btn").addEventListener("click", () => abrirFormularioEntrega(m.marker.getPosition(), m, i));
+      lista.appendChild(li);
+    });
+
+    Sortable.create(lista, {
+      animation: 150,
+      onEnd: function(evt) {
+        const movedItem = markers.splice(evt.oldIndex, 1)[0];
+        markers.splice(evt.newIndex, 0, movedItem);
+        actualizarLista();
+      }
+    });
+  }
+
+  // --- Rutas ---
+  function recalcularRuta() {
+    if (activeRenderer) {
+      activeRenderer.setMap(null);
+      activeRenderer = null;
+    }
+
+    if (!userPos || markers.length === 0 || currentDestinationIndex >= markers.length) {
+      routePanel.style.display = "none";
+      return;
+    }
+
+    const destino = markers[currentDestinationIndex].marker.getPosition();
+
+    activeRenderer = new google.maps.DirectionsRenderer({
+      map,
+      suppressMarkers: true,
+      polylineOptions: { strokeColor: "#4285F4", strokeWeight: 6, strokeOpacity: 0.6 }
+    });
+
+    directionsService.route({
+      origin: userPos,
+      destination: destino,
+      travelMode: google.maps.TravelMode.DRIVING,
+    }, (res, status) => {
+      if (status === "OK") {
+        activeRenderer.setDirections(res);
+        const route = res.routes[0].legs[0];
+        destNameEl.textContent = "Destino: " + markers[currentDestinationIndex].nombre;
+        etaTimeEl.textContent = "Tiempo estimado: " + route.duration.text;
+        distanceEl.textContent = "Distancia restante: " + route.distance.text;
+
+        const now = new Date();
+        now.setSeconds(now.getSeconds() + route.duration.value);
+        arrivalTimeEl.textContent = "Hora estimada de llegada: " + now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+        routePanel.style.display = "block";
+      }
+    });
+  }
+
+  function comenzarRuta() {
+    if (!userPos || markers.length === 0) {
+      Swal.fire("Atención", "Necesitas tu ubicación y al menos una entrega.", "warning");
+      return;
+    }
+
+    currentDestinationIndex = 0;
+    recalcularRuta();
+
+    Swal.fire("🚗 Navegación iniciada", "El mapa seguirá tu posición en tiempo real.", "success");
+
+    if (watchId) navigator.geolocation.clearWatch(watchId);
+
+    watchId = navigator.geolocation.watchPosition(pos => {
+      const oldPos = { ...userPos };
+      userPos = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+      userMarker.setPosition(userPos);
+
+      if (oldPos) {
+        const dx = userPos.lng - oldPos.lng;
+        const dy = userPos.lat - oldPos.lat;
+        const heading = Math.atan2(dx, dy) * (180 / Math.PI);
+        map.setOptions({ center: userPos, heading: heading, tilt: 60 });
+        userMarker.setIcon({ ...userMarker.getIcon(), rotation: heading });
+      }
+
+      detectarLlegada();
+    }, err => {
+      Swal.fire("Error", "No se pudo acceder a tu ubicación en tiempo real.", "error");
+    }, { enableHighAccuracy: true, maximumAge: 0, timeout: 5000 });
+  }
+
+  function detenerRuta() {
+    if (watchId) {
+      navigator.geolocation.clearWatch(watchId);
+      watchId = null;
+      routePanel.style.display = "none";
+      if (activeRenderer) activeRenderer.setMap(null);
+      Swal.fire("Ruta detenida", "Has detenido el seguimiento GPS.", "info");
+    }
+  }
+
+  function detectarLlegada() {
+    if (currentDestinationIndex >= markers.length) return;
+
+    const destinoActual = markers[currentDestinationIndex];
+    const distancia = google.maps.geometry.spherical.computeDistanceBetween(
+      new google.maps.LatLng(userPos.lat, userPos.lng),
+      destinoActual.marker.getPosition()
+    );
+
+    if (distancia <= RADIO_LLEGADA_METROS) {
+      Swal.fire("✅ Entrega completada", `Has llegado a ${destinoActual.nombre}`, "success");
+      destinoActual.marker.setMap(null);
+
+      currentDestinationIndex++;
+      if (currentDestinationIndex < markers.length) {
+        recalcularRuta();
+      } else {
+        Swal.fire("🎉 Ruta completada", "Todas las entregas han sido completadas.", "success");
+        routePanel.style.display = "none";
+        if (activeRenderer) activeRenderer.setMap(null);
+      }
+    }
+  }
+
+  function centrarUbicacion() {
+    if (!navigator.geolocation) {
+      Swal.fire("Error", "Tu navegador no soporta geolocalización.", "error");
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(pos => {
+      userPos = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+      initUserMarker(userPos);
+      map.setCenter(userPos);
+      map.setZoom(18);
+      map.setTilt(60);
+      map.setHeading(0);
+      Swal.fire("📍", "Ubicación centrada en tu posición actual.", "success");
+    });
+  }
+
+  window.initMap = initMap;
+});
+</script>
+
+<script async src="https://maps.googleapis.com/maps/api/js?key=AIzaSyBDZbRuA1KlUYjFXSrmju0gemuX74GLz_E&libraries=geometry&callback=initMap"></script>
+</body>
+</html>
